@@ -1,0 +1,160 @@
+# Install required libraries
+!pip install transformers datasets
+
+# Import libraries
+import pandas as pd
+import re
+import numpy as np
+from google.colab import drive
+drive.mount('/content/drive')
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import accuracy_score, classification_report, f1_score
+from nltk.corpus import stopwords
+from nltk.tokenize import word_tokenize
+from nltk.stem import WordNetLemmatizer
+import nltk
+from transformers import BertTokenizer, BertForSequenceClassification, Trainer, TrainingArguments
+import torch
+from datasets import Dataset
+
+# Download necessary NLTK data
+nltk.download('punkt')
+nltk.download('stopwords')
+nltk.download('wordnet')
+
+# Step 1: Load the data
+train_file_path = '/content/drive/MyDrive/AA/train.csv'  # Update with the correct path
+test_file_path = '/content/drive/MyDrive/AA/test.csv'  # Update with the correct path
+unlabeled_file_path = '/content/drive/MyDrive/AA/en_test_without_labels.csv'  # Update with the correct path
+
+try:
+    train_data = pd.read_csv(train_file_path)
+    test_data = pd.read_csv(test_file_path)
+    unlabeled_data = pd.read_csv(unlabeled_file_path)
+    print("Data loaded successfully!")
+except Exception as e:
+    print(f"Error loading data: {e}")
+    raise  # Stop the script if an error occurs
+
+# Verify that the data is loaded and contains the required columns
+required_columns = {'text', 'binary'}
+if not required_columns.issubset(train_data.columns):
+    raise ValueError(f"Train data must contain the following columns: {required_columns}")
+if not required_columns.issubset(test_data.columns):
+    raise ValueError(f"Test data must contain the following columns: {required_columns}")
+if 'text' not in unlabeled_data.columns:
+    raise ValueError("Unlabeled data must contain the 'text' column")
+
+# Step 2: Preprocess the text data
+stop_words = set(stopwords.words('english'))
+lemmatizer = WordNetLemmatizer()
+
+def preprocess_text(text):
+    # Remove special tags and characters
+    text = re.sub(r'#USER#', '', text)
+    text = text.replace('&amp;', '&')
+    text = re.sub(r'[^a-zA-Z0-9\s.,;?!]+', '', text)
+    text = text.lower()
+
+    # Tokenization and remove stopwords
+    tokens = word_tokenize(text)
+    tokens = [word for word in tokens if word not in stop_words]
+
+    # Lemmatization
+    tokens = [lemmatizer.lemmatize(word) for word in tokens]
+
+    return ' '.join(tokens)
+
+# Apply preprocessing to the data
+train_data['cleaned_text'] = train_data['text'].apply(preprocess_text)
+test_data['cleaned_text'] = test_data['text'].apply(preprocess_text)
+unlabeled_data['cleaned_text'] = unlabeled_data['text'].apply(preprocess_text)
+
+# Step 3: Convert string labels to numeric labels
+label_mapping = {'Hope': 1, 'Not Hope': 0}
+train_data['binary'] = train_data['binary'].map(label_mapping)
+test_data['binary'] = test_data['binary'].map(label_mapping)
+
+# Step 4: Split the data
+X_train = train_data['cleaned_text']
+y_train = train_data['binary']
+X_test = test_data['cleaned_text']
+y_test = test_data['binary']
+
+# Step 5: Use BERT for text classification
+tokenizer = BertTokenizer.from_pretrained('bert-base-uncased')
+model = BertForSequenceClassification.from_pretrained('bert-base-uncased', num_labels=2)
+
+# Tokenize the data
+train_encodings = tokenizer(X_train.tolist(), truncation=True, padding=True, max_length=128)
+test_encodings = tokenizer(X_test.tolist(), truncation=True, padding=True, max_length=128)
+
+# Convert to Hugging Face Dataset
+train_dataset = Dataset.from_dict({
+    'input_ids': train_encodings['input_ids'],
+    'attention_mask': train_encodings['attention_mask'],
+    'labels': y_train.tolist()
+})
+
+test_dataset = Dataset.from_dict({
+    'input_ids': test_encodings['input_ids'],
+    'attention_mask': test_encodings['attention_mask'],
+    'labels': y_test.tolist()
+})
+
+# Step 6: Define training arguments
+training_args = TrainingArguments(
+    output_dir='./results',
+    num_train_epochs=3,  # Increase epochs for better performance
+    per_device_train_batch_size=16,
+    per_device_eval_batch_size=16,
+    warmup_steps=500,
+    weight_decay=0.01,
+    logging_dir='./logs',
+    logging_steps=10,
+    evaluation_strategy="epoch",
+    report_to="none"  # Disable W&B logging
+)
+
+# Step 7: Define Trainer
+trainer = Trainer(
+    model=model,
+    args=training_args,
+    train_dataset=train_dataset,
+    eval_dataset=test_dataset
+)
+
+# Step 8: Train the model
+trainer.train()
+
+# Step 9: Evaluate the model
+predictions = trainer.predict(test_dataset)
+y_pred_test = np.argmax(predictions.predictions, axis=-1)
+
+# Step 10: Evaluate the model on test data
+accuracy = accuracy_score(y_test, y_pred_test)
+f1 = f1_score(y_test, y_pred_test)
+print(f"Test Data Accuracy: {accuracy * 100:.2f}%")
+print(f"Test Data F1 Score: {f1 * 100:.2f}%")
+print("\nClassification Report on Test Data:")
+print(classification_report(y_test, y_pred_test))
+
+# Step 11: Make predictions on unlabeled data
+unlabeled_encodings = tokenizer(unlabeled_data['cleaned_text'].tolist(), truncation=True, padding=True, max_length=128)
+unlabeled_dataset = Dataset.from_dict({
+    'input_ids': unlabeled_encodings['input_ids'],
+    'attention_mask': unlabeled_encodings['attention_mask']
+})
+
+predictions = trainer.predict(unlabeled_dataset)
+unlabeled_predictions = np.argmax(predictions.predictions, axis=-1)
+
+# Step 12: Save predictions to CSV
+predictions_df = pd.DataFrame({
+    'text': unlabeled_data['cleaned_text'],
+    'predicted_binary': unlabeled_predictions
+})
+output_file_path = '/content/drive/MyDrive/AA/final_predictions.csv'
+predictions_df.to_csv(output_file_path, index=False)
+print(f"\nPredictions saved to: {output_file_path}")
+
